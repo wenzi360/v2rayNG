@@ -1,0 +1,101 @@
+name: Sync All  Releases
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      force_sync:
+        description: '即使当前仓库已存在对应 Tag 的 Release，也强制重新同步覆盖'
+        required: false
+        default: false
+        type: boolean
+      include_draft:
+        description: '是否同步草稿（Draft）状态的 Release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  sync-all-releases:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Sync all upstream releases and assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_REPO: 2dust/v2rayNG
+          TARGET_REPO: ${{ github.repository }}
+          FORCE_SYNC: ${{ github.event.inputs.force_sync }}
+          INCLUDE_DRAFT: ${{ github.event.inputs.include_draft }}
+        run: |
+          set -euo pipefail
+
+          WORK_DIR="$(mktemp -d)"
+          trap 'rm -rf "$WORK_DIR"' EXIT
+
+          # 分页拉取上游所有 Release（按发布顺序倒序处理，确保历史版本与最新版本都能完整同步）
+          gh api "repos/$UPSTREAM_REPO/releases?per_page=100" --paginate \
+            | jq -c '[.[] | select(.tag_name != null and .tag_name != "")] | reverse | .[]' \
+            > "$WORK_DIR/releases.jsonl"
+
+          TOTAL=$(wc -l < "$WORK_DIR/releases.jsonl")
+          echo "共获取到 $TOTAL 条上游 Release 记录。"
+
+          while IFS= read -r rel; do
+            tag=$(printf '%s' "$rel" | jq -r '.tag_name')
+            draft=$(printf '%s' "$rel" | jq -r '.draft')
+            prerelease=$(printf '%s' "$rel" | jq -r '.prerelease')
+            name=$(printf '%s' "$rel" | jq -r '.name // empty')
+            [ -z "$name" ] && name="$tag"
+
+            if [ "$draft" == "true" ] && [ "$INCLUDE_DRAFT" != "true" ]; then
+              echo "跳过 Draft Release: $tag"
+              continue
+            fi
+
+            if [ "$FORCE_SYNC" != "true" ] && gh release view "$tag" --repo "$TARGET_REPO" >/dev/null 2>&1; then
+              echo "目标仓库已存在 $tag，跳过。"
+              continue
+            fi
+
+            echo "正在同步 Release: $tag (prerelease=$prerelease, draft=$draft)..."
+            printf '%s' "$rel" | jq -r '.body // ""' > "$WORK_DIR/notes.md"
+
+            safe_tag="${tag//\//_}"
+            asset_dir="$WORK_DIR/assets_${safe_tag}"
+            mkdir -p "$asset_dir"
+
+            # 下载该 Release 下的全部附件；若某次无附件则允许跳过
+            gh release download "$tag" --repo "$UPSTREAM_REPO" --dir "$asset_dir" || true
+
+            # 若开启强制同步且目标仓库已有同名 Release，先删除旧 Release 再重建
+            if [ "$FORCE_SYNC" == "true" ]; then
+              gh release delete "$tag" --repo "$TARGET_REPO" --yes 2>/dev/null || true
+            fi
+
+            args=(
+              release create "$tag"
+              --repo "$TARGET_REPO"
+              --title "$name"
+              --notes-file "$WORK_DIR/notes.md"
+            )
+            [ "$prerelease" == "true" ] && args+=(--prerelease)
+            [ "$draft" == "true" ] && args+=(--draft)
+
+            shopt -s nullglob
+            assets=("$asset_dir"/*)
+            shopt -u nullglob
+
+            if [ "${#assets[@]}" -gt 0 ]; then
+              gh "${args[@]}" "${assets[@]}"
+              echo "✅ 已同步 $tag（共 ${#assets[@]} 个附件）"
+            else
+              gh "${args[@]}"
+              echo "✅ 已同步 $tag（无附件）"
+            fi
+
+            rm -rf "$asset_dir"
+          done < "$WORK_DIR/releases.jsonl"
